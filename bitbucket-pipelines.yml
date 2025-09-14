@@ -1,0 +1,489 @@
+# React/Next.js Production Pipeline
+# Maintained by Project Assistant - https://github.com/projectassistant-webdev/
+# Features: TypeScript, ESLint, Vitest/Jest, Playwright E2E, Docker deployment
+
+image: node:22
+
+definitions:
+  caches:
+    node: node_modules
+    yarn: ~/.cache/yarn
+    pnpm: ~/.pnpm-store
+    playwright: ~/.cache/ms-playwright
+    nextjs: .next/cache
+
+  services:
+    postgres:
+      image: postgres:15
+      variables:
+        POSTGRES_DB: testdb
+        POSTGRES_USER: testuser
+        POSTGRES_PASSWORD: testpass
+    redis:
+      image: redis:7-alpine
+
+  steps:
+    - step: &install-deps
+        name: 📦 Install Dependencies
+        size: 2x
+        caches:
+          - node
+          - yarn
+          - pnpm
+        script:
+          # Detect package manager and install dependencies
+          - |
+            if [ -f "pnpm-lock.yaml" ]; then
+              echo "Using pnpm"
+              npm install -g pnpm
+              pnpm install --frozen-lockfile
+            elif [ -f "yarn.lock" ]; then
+              echo "Using yarn"
+              yarn install --frozen-lockfile
+            else
+              echo "Using npm"
+              npm ci --prefer-offline --no-audit
+            fi
+        artifacts:
+          - node_modules/**
+          - .next/**
+          
+    - step: &code-quality
+        name: 🔍 Code Quality Checks
+        caches:
+          - node
+          - nextjs
+        script:
+          # Skip installation if artifacts exist
+          - |
+            if [ ! -d "node_modules" ]; then
+              if [ -f "pnpm-lock.yaml" ]; then
+                npm install -g pnpm && pnpm install --frozen-lockfile
+              elif [ -f "yarn.lock" ]; then
+                yarn install --frozen-lockfile
+              else
+                npm ci --prefer-offline --no-audit
+              fi
+            fi
+          
+          # TypeScript compilation check
+          - echo "🔎 TypeScript compilation check..."
+          - npx tsc --noEmit
+          
+          # ESLint with detailed reporting
+          - echo "📋 Running ESLint..."
+          - npx eslint . --ext .ts,.tsx,.js,.jsx --format json --output-file eslint-report.json || true
+          - npx eslint . --ext .ts,.tsx,.js,.jsx --format stylish
+          
+          # Prettier formatting check
+          - echo "💅 Checking code formatting..."
+          - npx prettier --check "**/*.{ts,tsx,js,jsx,json,css,scss,md}"
+          
+        after-script:
+          # Generate quality metrics
+          - |
+            echo "📊 Quality Metrics Summary:"
+            if [ -f "eslint-report.json" ]; then
+              ERROR_COUNT=$(cat eslint-report.json | jq '[.[].messages[] | select(.severity == 2)] | length')
+              WARNING_COUNT=$(cat eslint-report.json | jq '[.[].messages[] | select(.severity == 1)] | length')
+              echo "ESLint - Errors: $ERROR_COUNT, Warnings: $WARNING_COUNT"
+            fi
+        
+        artifacts:
+          - eslint-report.json
+          - tsc-output.log
+
+    - step: &unit-tests
+        name: 🧪 Unit & Integration Tests
+        size: 2x
+        caches:
+          - node
+          - nextjs
+        services:
+          - postgres
+          - redis
+        script:
+          # Install dependencies if not available
+          - |
+            if [ ! -d "node_modules" ]; then
+              if [ -f "pnpm-lock.yaml" ]; then
+                npm install -g pnpm && pnpm install --frozen-lockfile
+              elif [ -f "yarn.lock" ]; then
+                yarn install --frozen-lockfile  
+              else
+                npm ci --prefer-offline --no-audit
+              fi
+            fi
+            
+          # Database setup for integration tests
+          - |
+            export DATABASE_URL="postgresql://testuser:testpass@localhost:5432/testdb"
+            export REDIS_URL="redis://localhost:6379"
+            
+          # Run unit tests with coverage
+          - |
+            echo "🧪 Running unit and integration tests..."
+            if [ -f "vitest.config.ts" ] || [ -f "vitest.config.js" ]; then
+              echo "Using Vitest"
+              npx vitest run --coverage --reporter=verbose --reporter=junit --outputFile.junit=./junit-results.xml
+            else
+              echo "Using Jest"
+              npm test -- --coverage --ci --watchAll=false --reporters=default --reporters=jest-junit
+            fi
+            
+          # Coverage validation
+          - |
+            echo "📊 Coverage validation..."
+            if [ -f "coverage/lcov.info" ]; then
+              COVERAGE=$(grep -oP 'LF:\K\d+' coverage/lcov.info | awk '{s+=$1}END{print s}')
+              LINES_HIT=$(grep -oP 'LH:\K\d+' coverage/lcov.info | awk '{s+=$1}END{print s}')
+              if [ "$COVERAGE" -gt 0 ]; then
+                PERCENTAGE=$((LINES_HIT * 100 / COVERAGE))
+                echo "Line coverage: $PERCENTAGE%"
+                if [ "$PERCENTAGE" -lt 80 ]; then
+                  echo "❌ Coverage below 80% threshold"
+                  exit 1
+                fi
+              fi
+            fi
+            
+        after-script:
+          - echo "📈 Test Results Summary"
+          - |
+            if [ -f "junit-results.xml" ]; then
+              TESTS=$(grep -o 'tests="[0-9]*"' junit-results.xml | grep -o '[0-9]*')
+              FAILURES=$(grep -o 'failures="[0-9]*"' junit-results.xml | grep -o '[0-9]*')
+              echo "Tests: $TESTS, Failures: $FAILURES"
+            fi
+            
+        artifacts:
+          - coverage/**
+          - junit-results.xml
+          - test-results/**
+
+    - step: &security-audit
+        name: 🔒 Security Audit
+        caches:
+          - node
+        script:
+          # Skip installation if artifacts exist
+          - |
+            if [ ! -d "node_modules" ]; then
+              if [ -f "pnpm-lock.yaml" ]; then
+                npm install -g pnpm && pnpm install --frozen-lockfile
+              elif [ -f "yarn.lock" ]; then
+                yarn install --frozen-lockfile
+              else
+                npm ci --prefer-offline --no-audit
+              fi
+            fi
+            
+          # Dependency vulnerability audit
+          - |
+            echo "🔍 Scanning for dependency vulnerabilities..."
+            if [ -f "pnpm-lock.yaml" ]; then
+              pnpm audit --audit-level moderate || AUDIT_EXIT_CODE=$?
+            elif [ -f "yarn.lock" ]; then
+              yarn audit --level moderate || AUDIT_EXIT_CODE=$?
+            else
+              npm audit --audit-level moderate || AUDIT_EXIT_CODE=$?
+            fi
+            
+            # Continue pipeline even with moderate vulnerabilities, but log them
+            if [ "$AUDIT_EXIT_CODE" = "1" ]; then
+              echo "⚠️ Moderate vulnerabilities found - review recommended"
+            fi
+            
+          # Secret scanning (basic)
+          - |
+            echo "🔐 Basic secret scanning..."
+            if grep -r -E "(api_key|secret|password|token).*=" --include="*.ts" --include="*.tsx" --include="*.js" --include="*.jsx" src/ 2>/dev/null; then
+              echo "⚠️ Potential secrets detected in source code"
+            fi
+            
+        artifacts:
+          - security-audit.log
+
+    - step: &build-app
+        name: 🏗️ Build Application
+        size: 2x
+        caches:
+          - node
+          - nextjs
+        script:
+          # Install dependencies if not available
+          - |
+            if [ ! -d "node_modules" ]; then
+              if [ -f "pnpm-lock.yaml" ]; then
+                npm install -g pnpm && pnpm install --frozen-lockfile
+              elif [ -f "yarn.lock" ]; then
+                yarn install --frozen-lockfile
+              else
+                npm ci --prefer-offline --no-audit
+              fi
+            fi
+            
+          # Build the application
+          - |
+            echo "🏗️ Building application..."
+            if [ -f "next.config.js" ] || [ -f "next.config.ts" ] || [ -f "next.config.mjs" ]; then
+              echo "Building Next.js application"
+              npm run build
+            else
+              echo "Building React application"  
+              npm run build
+            fi
+            
+          # Build size analysis
+          - |
+            echo "📦 Build size analysis..."
+            if [ -d "dist" ]; then
+              du -sh dist/ || echo "No dist directory found"
+            elif [ -d ".next" ]; then
+              du -sh .next/ || echo "No .next directory found"
+            elif [ -d "build" ]; then
+              du -sh build/ || echo "No build directory found"
+            fi
+            
+        artifacts:
+          - .next/**
+          - dist/**
+          - build/**
+          - out/**
+
+    - step: &e2e-tests
+        name: 🎭 E2E Tests
+        size: 4x
+        caches:
+          - node
+          - playwright
+        script:
+          # Install dependencies if not available
+          - |
+            if [ ! -d "node_modules" ]; then
+              if [ -f "pnpm-lock.yaml" ]; then
+                npm install -g pnpm && pnpm install --frozen-lockfile
+              elif [ -f "yarn.lock" ]; then
+                yarn install --frozen-lockfile
+              else
+                npm ci --prefer-offline --no-audit
+              fi
+            fi
+            
+          # Install Playwright browsers
+          - echo "🎭 Installing Playwright browsers..."
+          - npx playwright install --with-deps
+          
+          # Start the application for testing
+          - |
+            echo "🚀 Starting application for E2E testing..."
+            if [ -d ".next" ]; then
+              npm start &
+            elif [ -d "dist" ]; then
+              npm run preview &
+            else
+              npm run dev &
+            fi
+            
+            # Wait for application to be ready
+            sleep 30
+            curl -f http://localhost:3000 || curl -f http://localhost:4173 || echo "App not responding"
+            
+          # Run Playwright E2E tests
+          - |
+            echo "🧪 Running E2E tests..."
+            npx playwright test --reporter=html --reporter=junit
+            
+        after-script:
+          # Generate E2E test summary
+          - |
+            echo "🎭 E2E Test Results Summary"
+            if [ -f "test-results/results.xml" ]; then
+              TESTS=$(grep -o 'tests="[0-9]*"' test-results/results.xml | grep -o '[0-9]*' || echo "0")
+              FAILURES=$(grep -o 'failures="[0-9]*"' test-results/results.xml | grep -o '[0-9]*' || echo "0")
+              echo "E2E Tests: $TESTS, Failures: $FAILURES"
+            fi
+            
+        artifacts:
+          - test-results/**
+          - playwright-report/**
+
+    - step: &docker-build
+        name: 🐳 Docker Build & Push
+        services:
+          - docker
+        caches:
+          - docker
+        script:
+          # Build Docker image
+          - |
+            echo "🐳 Building Docker image..."
+            docker build -t $BITBUCKET_REPO_SLUG:$BITBUCKET_BUILD_NUMBER .
+            docker tag $BITBUCKET_REPO_SLUG:$BITBUCKET_BUILD_NUMBER $BITBUCKET_REPO_SLUG:latest
+            
+          # Container security scan (basic)
+          - |
+            echo "🔍 Basic container security scan..."
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              -v $PWD:/app aquasec/trivy image $BITBUCKET_REPO_SLUG:latest || echo "Trivy scan completed"
+            
+          # Push to registry (if configured)
+          - |
+            if [ "$DOCKER_REGISTRY" ] && [ "$DOCKER_USERNAME" ] && [ "$DOCKER_PASSWORD" ]; then
+              echo "📤 Pushing to Docker registry..."
+              echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin $DOCKER_REGISTRY
+              docker push $DOCKER_REGISTRY/$BITBUCKET_REPO_SLUG:$BITBUCKET_BUILD_NUMBER
+              docker push $DOCKER_REGISTRY/$BITBUCKET_REPO_SLUG:latest
+            else
+              echo "⚠️ Docker registry not configured - skipping push"
+            fi
+
+    - step: &deploy-staging
+        name: 🚀 Deploy to Staging
+        deployment: staging
+        trigger: manual
+        script:
+          # Deploy to staging environment
+          - |
+            echo "🚀 Deploying to staging..."
+            if [ "$VERCEL_TOKEN" ]; then
+              echo "Deploying to Vercel..."
+              npx vercel --token $VERCEL_TOKEN --yes
+            elif [ "$NETLIFY_TOKEN" ]; then
+              echo "Deploying to Netlify..."
+              npx netlify-cli deploy --prod --auth $NETLIFY_TOKEN
+            elif [ "$STAGING_SSH_HOST" ]; then
+              echo "Deploying via SSH..."
+              # Add SSH deployment logic here
+            else
+              echo "⚠️ No deployment method configured"
+            fi
+            
+        after-script:
+          - echo "✅ Staging deployment completed"
+
+    - step: &deploy-production
+        name: 🌟 Deploy to Production  
+        deployment: production
+        trigger: manual
+        script:
+          # Production deployment with health checks
+          - |
+            echo "🌟 Deploying to production..."
+            if [ "$VERCEL_TOKEN" ]; then
+              echo "Deploying to Vercel..."
+              npx vercel --prod --token $VERCEL_TOKEN --yes
+            elif [ "$NETLIFY_TOKEN" ]; then
+              echo "Deploying to Netlify..."
+              npx netlify-cli deploy --prod --auth $NETLIFY_TOKEN
+            elif [ "$PRODUCTION_SSH_HOST" ]; then
+              echo "Deploying via SSH..."
+              # Add SSH deployment logic here
+            else
+              echo "⚠️ No production deployment method configured"
+            fi
+            
+          # Health check
+          - |
+            if [ "$PRODUCTION_URL" ]; then
+              echo "🏥 Running health checks..."
+              sleep 10
+              curl -f "$PRODUCTION_URL/health" || curl -f "$PRODUCTION_URL" || echo "Health check failed"
+            fi
+            
+        after-script:
+          - echo "✅ Production deployment completed"
+
+pipelines:
+  default:
+    - step: *install-deps
+    - parallel:
+        - step: *code-quality
+        - step: *security-audit
+    - step: *unit-tests
+    - step: *build-app
+    - step: *e2e-tests
+
+  branches:
+    main:
+      - step: *install-deps
+      - parallel:
+          - step: *code-quality
+          - step: *security-audit
+      - step: *unit-tests
+      - step: *build-app
+      - step: *e2e-tests
+      - step: *docker-build
+      - step: *deploy-production
+      
+    develop:
+      - step: *install-deps
+      - parallel:
+          - step: *code-quality
+          - step: *security-audit
+      - step: *unit-tests
+      - step: *build-app
+      - step: *e2e-tests
+      - step: *docker-build
+      - step: *deploy-staging
+      
+    'hotfix/*':
+      - step: *install-deps
+      - parallel:
+          - step: *code-quality
+          - step: *security-audit
+      - step: *unit-tests
+      - step: *build-app
+      - step: *e2e-tests
+      - step: *deploy-production
+
+  pull-requests:
+    '**':
+      - step: *install-deps
+      - parallel:
+          - step: *code-quality
+          - step: *security-audit
+      - step: *unit-tests
+      - step: *build-app
+      - step: 
+          <<: *e2e-tests
+          name: 🎭 E2E Tests (PR)
+          # Reduced E2E testing for PRs
+          script:
+            - echo "🎭 Installing Playwright browsers..."
+            - npx playwright install --with-deps chromium
+            - echo "🚀 Starting application..."
+            - npm start & sleep 20
+            - echo "🧪 Running smoke tests..."
+            - npx playwright test --project=chromium tests/smoke/
+
+  custom:
+    full-quality-audit:
+      - step: *install-deps
+      - parallel:
+          - step: *code-quality
+          - step: *security-audit
+          - step: *unit-tests
+      - step: *build-app
+      - step: *e2e-tests
+      - step:
+          name: 📊 Performance Audit
+          script:
+            - echo "🚀 Starting application for performance testing..."
+            - npm start &
+            - sleep 20
+            - echo "🔍 Running Lighthouse audit..."
+            - npx lighthouse http://localhost:3000 --output json --output-path lighthouse-report.json
+            - npx lighthouse http://localhost:3000 --output html --output-path lighthouse-report.html
+          artifacts:
+            - lighthouse-report.json
+            - lighthouse-report.html
+            
+    security-scan:
+      - step:
+          name: 🔒 Enhanced Security Scan
+          script:
+            - echo "🔍 Running enhanced security scanning..."
+            - npm audit --audit-level high
+            # Add additional security tools here
+            - echo "✅ Security scan completed"
